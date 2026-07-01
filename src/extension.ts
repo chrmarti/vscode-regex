@@ -6,6 +6,7 @@
 
 import * as vscode from 'vscode';
 import { registerChatParticipant } from './chat';
+import { describeMatchStatus, findRegexMatches, MatchResult, readTextForMatching } from './matcher';
 
 declare type IntervalToken = object;
 declare function setInterval(fn: () => void, delay: number): IntervalToken;
@@ -19,6 +20,9 @@ export function activate(context: vscode.ExtensionContext) {
     const haxeRegexRegex = /(^|\s|[()={},:?;])(~\/((?:\\\/|\[[^\]]*\]|[^/])+)\/([gimsu]*))(\s|[.()={},:?;]|$)/g;
     const regexHighlight = vscode.window.createTextEditorDecorationType({ backgroundColor: 'rgba(100,100,100,.35)' });
     const matchHighlight = vscode.window.createTextEditorDecorationType({ backgroundColor: 'rgba(255,255,0,.35)' });
+    const matchOutput = vscode.window.createOutputChannel('Regex Previewer');
+    const reportedMatchStatuses = new Map<string, MatchResult['status']>();
+    context.subscriptions.push(matchOutput);
 
     const matchesFileContent = `Lorem ipsum dolor sit amet, consectetur adipiscing elit,
 sed do eiusmod tempor incididunt ut labore et dolore magna
@@ -177,11 +181,20 @@ https://github.com/chrmarti/vscode-regex
         range: vscode.Range;
     }
 
+    interface DecoratedMatchResult {
+
+        status: MatchResult['status'];
+
+        matches: Match[];
+    }
+
     class RegexMatchDecorator {
 
         private stableRegexEditor?: vscode.TextEditor;
         private stableRegexMatch?: RegexMatch;
         private disposables: vscode.Disposable[] = [];
+        private updateCancellation?: vscode.CancellationTokenSource;
+        private updateVersion = 0;
 
         constructor(private matchEditor: vscode.TextEditor) {
 
@@ -225,13 +238,22 @@ https://github.com/chrmarti/vscode-regex
         }
 
         public dispose() {
+            this.updateVersion++;
+            this.updateCancellation?.cancel();
+            this.updateCancellation?.dispose();
+            this.updateCancellation = undefined;
             discardDecorator(this.matchEditor);
             this.disposables.forEach(disposable => {
                 disposable.dispose();
             });
         }
 
-        public update() {
+        public async update() {
+            const updateVersion = ++this.updateVersion;
+            this.updateCancellation?.cancel();
+            this.updateCancellation?.dispose();
+            const updateCancellation = new vscode.CancellationTokenSource();
+            this.updateCancellation = updateCancellation;
             const regexEditor = this.stableRegexEditor = findRegexEditor() || this.stableRegexEditor;
             let regex = regexEditor && findRegexAtCaret(regexEditor);
             if (this.stableRegexMatch) {
@@ -241,12 +263,21 @@ https://github.com/chrmarti/vscode-regex
                     regex = this.stableRegexMatch;
                 }
             }
-            const matches = regex && regexEditor !== this.matchEditor ? findMatches(regex, this.matchEditor.document) : [];
-            this.matchEditor.setDecorations(matchHighlight, matches.map(match => match.range));
 
             if (regexEditor) {
                 regexEditor.setDecorations(regexHighlight, (this.stableRegexMatch || regexEditor !== vscode.window.activeTextEditor) && regex ? [ regex.range ] : []);
             }
+
+            const result: DecoratedMatchResult = regex && regexEditor !== this.matchEditor
+                ? await findMatches(regex, this.matchEditor.document, updateCancellation.token)
+                : { status: 'complete', matches: [] };
+            if (updateVersion !== this.updateVersion) {
+                return;
+            }
+            this.matchEditor.setDecorations(matchHighlight, result.matches.map(match => match.range));
+            reportMatchStatus(result, this.matchEditor.document);
+            updateCancellation.dispose();
+            this.updateCancellation = undefined;
         }
     }
 
@@ -318,20 +349,37 @@ https://github.com/chrmarti/vscode-regex
             }
     }
 
-    function findMatches(regexMatch: RegexMatch, document: vscode.TextDocument) {
-        const text = document.getText();
-        const matches: Match[] = [];
+    async function findMatches(regexMatch: RegexMatch, document: vscode.TextDocument, token: vscode.CancellationToken) {
+        const text = readTextForMatching(maxLength => {
+            const end = document.positionAt(maxLength);
+            return document.getText(new vscode.Range(new vscode.Position(0, 0), end));
+        });
         const regex = addGM(regexMatch.regex);
-        let match: RegExpExecArray | null;
-        while ((regex.global || !matches.length) && (match = regex.exec(text))) {
-            matches.push({
-                range: new vscode.Range(document.positionAt(match.index), document.positionAt(match.index + match[0].length))
-            });
-            // Handle empty matches (fixes #4)
-            if (regex.lastIndex === match.index) {
-                regex.lastIndex++;
+        const result = await findRegexMatches(regex, text, { cancellationToken: token });
+        return {
+            status: result.status,
+            matches: result.matches.map<Match>(match => ({
+                range: new vscode.Range(document.positionAt(match.start), document.positionAt(match.end))
+            })),
+        };
+    }
+
+    function reportMatchStatus(result: DecoratedMatchResult, document: vscode.TextDocument) {
+        const key = document.uri.toString();
+        const message = describeMatchStatus(result);
+        if (!message) {
+            if (result.status === 'complete') {
+                reportedMatchStatuses.delete(key);
             }
+            return;
         }
-        return matches;
+        if (reportedMatchStatuses.get(key) === result.status) {
+            return;
+        }
+
+        reportedMatchStatuses.set(key, result.status);
+        const outputMessage = `Regex Previewer: ${message} (${key})`;
+        matchOutput.appendLine(`[${new Date().toISOString()}] ${outputMessage}`);
+        vscode.window.setStatusBarMessage(outputMessage, 5000);
     }
 }
